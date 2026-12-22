@@ -622,6 +622,8 @@ typedef struct {
     uint8_t scale;                 // 1, or TOTK_SHADOW_SCALE for a shadow map made larger than the game's (vk_texture.c
                                    // shadow_scale_of): width and height above are the larger ones, the game's regions
                                    // are multiplied by it
+    uint8_t sharp;                 // the glyph sheet with its larger one as level 0 (vk_texture.c sharp_sheet): width and
+                                   // height above are level 0's, twice the game's; views show both levels
     uint8_t gone;                  // the entry was dropped (vk_texture.c destroy_tex, under the texture lock): image and
                                    // record live until the submission being recorded is done, and nothing may be cached
                                    // by its image handle, which the driver can hand out again after that
@@ -670,6 +672,7 @@ VkSampler vk_sampler_by_id_locked(int id);
 // on the Switch although the game binds a linear sampler, and MacNativeGames samples it the same way. VK_NULL_HANDLE
 // for an empty slot.
 VkSampler vk_sampler_point_by_id_locked(int id);
+VkSampler vk_sampler_sharp_by_id_locked(int id);   // the slot's sampler for VkTexImage.sharp
 uint32_t vk_texture_slots_gen(void);
 // TOTK_BIND_INC=check: keep the last 64 slot registrations (vk_texture_registers); off unless set.
 void vk_texture_note_registers(int on);

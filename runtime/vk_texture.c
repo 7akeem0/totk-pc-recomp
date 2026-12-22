@@ -24,6 +24,7 @@
 #include "nvn_api.h"
 #include "nvn_hmap.h"
 #include "nvn_tex.h"
+#include "sharp_text.h"
 #include "tex.h"
 #include "vk.h"
 #include "vk_dlaa.h"
@@ -46,6 +47,7 @@ typedef struct Tex {
     uint32_t wgen;                // page generation of the last upload check
     uint32_t checked;             // submit_epoch of the last check from a draw binding
     int uploaded, released;
+    uint32_t sharp_seen;          // pub.sharp: the glyphs its larger level holds (sharp_text_changes); 0 none yet
     uint32_t rev_epoch, rev_pos;  // the state scan made it live in that submission at that op (vk_texture_revive)
     uint32_t own_epoch, own_pos;  // a chunk made it GPU-owned in that submission at that op (vk_texture_gpu_written)
     uint32_t n_up;                // uploads of this entry (vk_texture_debug)
@@ -87,8 +89,10 @@ typedef struct {
     view_t v;
     tex_t t;
 } TexSlot;
-typedef struct { samp_par p; VkSampler s, sp; uint8_t used; } SampSlot;   // s: vk_sampler_for(&p) once looked up; sp:
-                                                                           // its point-sampled form (vk_sampler_point_by_id_locked)
+typedef struct { samp_par p; VkSampler s, sp, st; uint8_t used; } SampSlot;   // s: vk_sampler_for(&p) once looked up;
+                                                                              // sp: its point-sampled form (vk_sampler_
+                                                                              // point_by_id_locked); st: its form for the
+                                                                              // glyph sheet (vk_sampler_sharp_by_id_locked)
 
 static PlatRMutex tex_lock;
 static PlatOnce tex_once = PLAT_ONCE_INIT;
@@ -417,6 +421,17 @@ static int shadow_scale_of(const nvn_texdesc *d, const TexVkFormat *f, uint32_t 
     return d->width * (uint32_t)scale <= most ? scale : 1;
 }
 
+// The game's glyph sheet gets an image of two levels when TOTK_SHARP_TEXT gave it a larger one (sharp_text.h): level 0
+// the glyphs at twice the size, level 1 the game's own sheet, uploaded as ever. Its sampler (vk_sampler_sharp_by_id_
+// locked) takes level 0 where text is shown larger than the game drew it and level 1 elsewhere, so text at or below its
+// own size looks as before. Shaders sample it with normalised coordinates and see nothing of it.
+static int sharp_sheet(const tex_t *t) {
+    const nvn_texdesc *d = &t->d;
+    return d->format == NVN_FORMAT_R8 && d->target == NVN_TEXTURE_TARGET_2D && d->levels <= 1 && d->samples <= 1 &&
+           nvn_tex_is_linear(d) && tex_mirrored(t) && sharp_text_is_sheet((uintptr_t)t->mem, d->width, d->height) &&
+           umax(d->width, d->height) * SHARP_TEXT_SCALE <= vk_ctx()->props.limits.maxImageDimension2D;
+}
+
 // defer_init: the caller records the image's first transition (init_image or alias_copy).
 static Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
     static volatile int32_t n_unmapped, n_unsupported, n_failed, n_unbound, n_thick;
@@ -446,7 +461,9 @@ static Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
     }
     int scale = shadow_scale_of(d, &f, d->samples > 1 ? (uint32_t)d->samples : 1, tex_mirrored(t));
     w *= (uint32_t)scale, h *= (uint32_t)scale;
-    uint32_t levels = umax(d->levels, 1), most = 1;
+    int sharp = sharp_sheet(t);
+    if (sharp) w *= SHARP_TEXT_SCALE, h *= SHARP_TEXT_SCALE;
+    uint32_t levels = sharp ? 2 : umax(d->levels, 1), most = 1;
     for (uint32_t s = umax(umax(w, h), depth); s > 1; s >>= 1) most++;
     if (levels > most) levels = most;
     uint32_t samples = d->samples > 1 ? (uint32_t)d->samples : 1;
@@ -556,6 +573,10 @@ static Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
             log_limited(&n_failed, "image creation failed (%d): nvn fmt %#x %ux%ux%u target %d levels %u layers %u", (int)r,
                         d->format, w, h, depth, d->target, levels, layers);
             free(e);
+            if (sharp) {
+                sharp_text_give_up();
+                return create_tex(t, k, defer_init);
+            }
             return NULL;
         }
     }
@@ -584,6 +605,7 @@ static Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
     p->block_views = (uint8_t)block_views;
     p->fb_usage = (uint8_t)fb_usage;
     p->scale = (uint8_t)scale;
+    p->sharp = (uint8_t)sharp;
 
     if (!defer_init) init_new(e);
     return e;
@@ -1187,6 +1209,7 @@ static void upload_cpu(Tex *e) {
                 log_limited(&n_undecoded, "ASTC texture %#llx (fmt %#x %ux%u) not decoded on the GPU: left as it was",
                             (unsigned long long)e->pub.addr, d->format, d->width, d->height);
         } else {
+            if (e->pub.sharp) rg[k0].imageSubresource.mipLevel = 1;   // the glyph sheet (sharp_sheet): one region
             vkCmdCopyBufferToImage(cb, sb, e->pub.image, VK_IMAGE_LAYOUT_GENERAL, k1 - k0, rg + k0);
         }
         barrier(cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, ALL_RW);
@@ -1267,7 +1290,7 @@ static int upload_linear(Tex *e) {
     VkCommandBuffer cb = vk_upload_begin();
     VkBufferImageCopy rg = {.bufferOffset = sp.offset, .bufferRowLength = stride / (uint32_t)bpb * (uint32_t)bw,
                             .bufferImageHeight = (uint32_t)rows * (uint32_t)bh,
-                            .imageSubresource = {e->pub.aspect, 0, 0, 1}, .imageExtent = {w, h, 1}};
+                            .imageSubresource = {e->pub.aspect, e->pub.sharp, 0, 1}, .imageExtent = {w, h, 1}};
     // Earlier GPU writes into the pool before the read; the image's earlier uses before its copy.
     barrier(cb, ALL_RW, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
     vkCmdCopyBufferToImage(cb, sp.buffer, e->pub.image, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
@@ -1458,6 +1481,48 @@ static int upload_gpu(Tex *e) {
 static _Thread_local uint32_t tex_uploads_here;
 uint32_t vk_texture_uploads_here(void) { return tex_uploads_here; }
 
+// The larger level of the glyph sheet's image (sharp_sheet): what the game drew since the last time. Glyphs are few and
+// small, so a menu that opens costs a few copies of some KiB; a new image takes every row in use.
+static void upload_sharp(Tex *e) {
+    int all = !e->sharp_seen;
+    if (!all && e->sharp_seen == sharp_text_newest()) return;
+    for (;;) {
+        SharpRect r[64];
+        VkBufferImageCopy rg[64];
+        int n = sharp_text_changes(&e->sharp_seen, all, r, 64);
+        if (!n) return;
+        VkDeviceSize total = 0;
+        for (int i = 0; i < n; i++) {
+            rg[i] = (VkBufferImageCopy){.bufferOffset = total, .imageSubresource = {e->pub.aspect, 0, 0, 1},
+                                        .imageOffset = {(int32_t)r[i].x, (int32_t)r[i].y, 0},
+                                        .imageExtent = {r[i].w, r[i].h, 1}};
+            total += ((VkDeviceSize)r[i].w * r[i].h + 15) & ~15ull;
+        }
+        VkBuffer sb;
+        VkCommandBuffer cb = vk_upload_begin();
+        uint8_t *stg = vk_staging(total, &sb, NULL);
+        for (int i = 0; i < n; i++) sharp_text_copy(&r[i], stg + rg[i].bufferOffset);
+        barrier(cb, ALL_RW, VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        if (all) {
+            VkClearColorValue zero = {0};
+            VkImageSubresourceRange level = {e->pub.aspect, 0, 1, 0, 1};
+            vkCmdClearColorImage(cb, e->pub.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &level);
+            barrier(cb, VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT,
+                    VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        }
+        // One copy each: a place the game used twice since the last time is written twice, in that order.
+        for (int i = 0; i < n; i++) {
+            if (i) barrier(cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT,
+                           VK_ACCESS_2_TRANSFER_WRITE_BIT);
+            vkCmdCopyBufferToImage(cb, sb, e->pub.image, VK_IMAGE_LAYOUT_GENERAL, 1, &rg[i]);
+        }
+        barrier(cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, ALL_RW);
+        vk_upload_end();
+        if (vk_upload_held() > UPLOAD_HELD_MAX) vk_upload_flush(0);
+        all = 0;
+    }
+}
+
 // Copies the whole storage into the image (every level and layer the image has): on the GPU where it can
 // (upload_gpu), else on the CPU.
 static void upload(Tex *e) {
@@ -1467,6 +1532,7 @@ static void upload(Tex *e) {
     if (!nvn_fmt_bpb(d->format, &bw, &bh) || !t->mem) return;
     uint64_t p0 = perf_begin(), u0 = kern_now_ns();
     if (!upload_gpu(e)) upload_cpu(e);
+    if (e->pub.sharp) upload_sharp(e);
     int why = up_why;
     uint64_t dt = kern_now_ns() - u0;
     up_n[why]++, up_bytes[why] += t->L.size, up_ns[why] += dt;
@@ -1533,6 +1599,7 @@ static void make_fresh(Tex *e) {
     e->wgen = now;
     e->last_ch = ch;
     if (ch) upload(e);   // 1 written, -1 not tracked: both upload again
+    else if (e->pub.sharp) upload_sharp(e);   // a glyph drawn after its pages were last seen written
 }
 
 // make_fresh for draw bindings: the page check answers from this submission's write-watch snapshot (vk_memory.c
@@ -1547,6 +1614,7 @@ static void make_fresh_snap(Tex *e) {
     if (!e->uploaded) { upload(e); return; }
     e->last_ch = ch;
     if (ch) upload(e);
+    else if (e->pub.sharp) upload_sharp(e);
 }
 
 // ---------------------------------------------------------------- aliases (TOTK_TEX_ALIAS)
@@ -1998,6 +2066,16 @@ void vk_texture_range_gone(uint64_t lo, uint64_t size, VmaAllocation alloc) {
     unlock();
 }
 
+// The glyph sheet at addr got its larger one (sharp_text.c): an image made before that is made again at its next use.
+void vk_texture_renew(uint64_t addr) {
+    lock();
+    for (Tex *p = nvn_hm_get(&by_addr, &addr), *nx; p; p = nx) {
+        nx = p->next_at;
+        if (!p->pub.sharp && sharp_sheet(&p->t) && tex_recreatable(p)) destroy_tex(p);
+    }
+    unlock();
+}
+
 // ---------------------------------------------------------------- descriptor slots
 void vk_texture_register(int id, const tex_t *t, const view_t *v) {
     if (id < 0 || id >= (1 << 20)) rt_fatal("vk: texture slot %d out of range", id);
@@ -2196,7 +2274,7 @@ int vk_texture_push_base(const VkTexImage *img, uint32_t *wg, uint64_t *addr, ui
     const Tex *e = (const Tex *)img;   // pub is the first member
     *wg = e->wgen, *addr = e->pub.addr, *size = e->t.L.size;
     if (!e->pub.mirrored || e->pub.gpu_owned) return VK_TEXCHK_NONE;   // make_fresh and make_fresh_snap return at once
-    return e->uploaded ? VK_TEXCHK_REGIONS : VK_TEXCHK_PULL;
+    return e->uploaded && !e->pub.sharp ? VK_TEXCHK_REGIONS : VK_TEXCHK_PULL;   // sharp: page writes are not all of it
 }
 
 int vk_texture_slot_checked(int id) {
@@ -3277,7 +3355,7 @@ void vk_sampler_register(int id, const samp_par *s) {
         sslots = p, nsslots = n;
     }
     sslots[id].p = *s;
-    sslots[id].s = sslots[id].sp = VK_NULL_HANDLE;
+    sslots[id].s = sslots[id].sp = sslots[id].st = VK_NULL_HANDLE;
     sslots[id].used = 1;
     samp_gen++;
     vk_bind_epoch_bump();
@@ -3298,7 +3376,7 @@ void vk_sampler_dlss_bias(float b) {
     lock();
     if (b != dlss_bias) {
         dlss_bias = b;
-        for (int i = 0; i < nsslots; i++) sslots[i].s = sslots[i].sp = VK_NULL_HANDLE;   // looked up again (the key moves)
+        for (int i = 0; i < nsslots; i++) sslots[i].s = sslots[i].sp = sslots[i].st = VK_NULL_HANDLE;   // looked up again
         samp_gen++;
         vk_bind_epoch_bump();
     }
@@ -3354,6 +3432,24 @@ VkSampler vk_sampler_point_by_id_locked(int id) {
         s->sp = sampler_for(c, &k);
     }
     return s->sp;
+}
+
+// For the glyph sheet's image (sharp_sheet). A sampler with MIPMAP_MODE_NEAREST takes the level nearest to the texels
+// per pixel: with half a level off, that is level 1, the game's own sheet, from one of its texels per pixel up (0.48
+// keeps text shown at exactly that size on it), and level 0 where a texel of the game's is larger than a pixel.
+VkSampler vk_sampler_sharp_by_id_locked(int id) {
+    VkCtx *c = vk_ctx();
+    if (!c || id < 0 || id >= nsslots || !sslots[id].used) return VK_NULL_HANDLE;
+    SampSlot *s = &sslots[id];
+    if (!s->st) {
+        samp_par k = s->p;
+        k.minf = k.minf == NVN_MIN_FILTER_NEAREST || k.minf == NVN_MIN_FILTER_NEAREST_MIPMAP_NEAREST ||
+                         k.minf == NVN_MIN_FILTER_NEAREST_MIPMAP_LINEAR
+                     ? NVN_MIN_FILTER_NEAREST_MIPMAP_NEAREST : NVN_MIN_FILTER_LINEAR_MIPMAP_NEAREST;
+        k.lod_min = 0, k.lod_max = 1, k.lod_bias = -0.48f;
+        s->st = sampler_for(c, &k);
+    }
+    return s->st;
 }
 
 VkSampler vk_sampler_by_id(int id) {

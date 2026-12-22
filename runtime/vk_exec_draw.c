@@ -1200,6 +1200,7 @@ static VkImageView get_view(VkExec *ex, const VkTexImage *img, const view_t *v, 
     if (l0 >= img->levels) return VK_NULL_HANDLE;
     uint32_t nl = hv && v->set_levels && v->nlevels ? v->nlevels : img->levels - l0;
     if (l0 + nl > img->levels) nl = img->levels - l0;
+    if (img->sharp) l0 = 0, nl = img->levels;   // the glyph sheet: the game knows of one level (vk_texture.c sharp_sheet)
     if (storage) nl = 1;
     uint32_t y0 = 0, ny = 1;
     if (vt != VK_IMAGE_VIEW_TYPE_3D) {
@@ -2749,7 +2750,9 @@ static void tex_info_full(VkExec *ex, const GfxShaderRes *r, uint64_t h, int sto
             int sid = (int)(h >> 20 & 0xfff);
             int point = img && (img->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) && !(r->type & 0x400) &&
                         vk_exec_view_aspect(img, &v, hv) != VK_IMAGE_ASPECT_STENCIL_BIT;
-            samp = point ? vk_sampler_point_by_id_locked(sid) : vk_sampler_by_id_locked(sid);
+            samp = point                ? vk_sampler_point_by_id_locked(sid)
+                   : img && img->sharp ? vk_sampler_sharp_by_id_locked(sid)
+                                       : vk_sampler_by_id_locked(sid);
         }
     }
     if (!view) {

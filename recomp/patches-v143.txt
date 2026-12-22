@@ -1422,6 +1422,13 @@ site exitbtn main 2192efc 97a6ad31 946533c5  # bl 0xb3e3c0 (message lookup) -> p
 site exitbtn main 2193044 97a6acdf 94653373  # bl 0xb3e3c0 (message lookup) -> page+0xe10
 site exitbtn main 2b79e80 977f1150 943d97e4  # bl 0xb3e3c0 (message lookup) -> page+0xe10
 
+# The game's glyph update, for sharper text at large output sizes (runtime/sharp_text.c). Having copied a glyph's bitmap
+# into its sheet it gives the bitmap back: ScalableFontEngine::ReleasesGlyph(x0 engine, x1 bitmap). The cache (x19), the
+# glyph (x25) and the sheet's memory (x28) go along in x2 to x4, which the call neither reads nor has to keep; the
+# runtime observes it. Switched off at start where the output has 1080 lines or fewer.
+set sharptext TOTK_SHARP_TEXT 1
+site sharptext main cd8ff0 947b7b6c aa1303e2 aa1903e3 aa1c03e4 947b7b6c   # mov x2, x19; mov x3, x25; mov x4, x28; bl 0x2bb7da0
+
 # Cubemap/IBL probe update divider at 30 Hz (runtime/frame_rate.c cubemap_hook, page +0xf40).
 # f_70000bf340 checks [x8 + 0x530] at main+0xbf360 before calling f_70000c04b0 and queueing probe jobs;
 # x0 holds mgr, x30 is already saved in the prologue, and NZCV is dead around the site.

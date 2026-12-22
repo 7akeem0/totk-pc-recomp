@@ -23,6 +23,7 @@
 #include "mods.h"
 #include "nvn_api.h"
 #include "platform/platform.h"
+#include "sharp_text.h"
 #include "vk.h"
 #include "gameplay_tweaks.h"
 
@@ -390,6 +391,7 @@ void rt_boot(void) {
     frame_step_init();
     gameplay_tweaks_init();
     res_init();
+    sharp_text_init();
     cheats_init();   // after the patch sets: a cheat's set follows its setting
     cb_addr[0] = hostfn_register("<rtld loader_ready>", cb_loader_ready);
     cb_addr[1] = hostfn_register("<rtld module_inits>", cb_module_inits);
